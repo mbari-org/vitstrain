@@ -2,6 +2,13 @@
 
 
 
+## v0.12.0 (2026-11-28)
+
+### Feature
+
+* feat: add huggingface exporter ([`ba0dcb8`](https://github.com/mbari-org/vitstrain/commit/ba0dcb80fafc621bc4ef30a863dd5c0b6bdc82ff))
+
+
 ## v0.11.0 (2026-10-20)
 
 ### Build
