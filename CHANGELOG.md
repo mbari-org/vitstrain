@@ -2,6 +2,29 @@
 
 
 
+## v0.12.1 (2026-12-03)
+
+### Fix
+
+* fix: Merge pull request #25 from mbari-org/fix/split-before-pad
+
+fix: split original images before padding training set ([`666f4c4`](https://github.com/mbari-org/vitstrain/commit/666f4c4e1494bd8f03309a74d7c72d5d620fc4bc))
+
+* fix: split original images first, then pad training set only
+
+Augmented images were being generated before the train/val/test split,
+allowing them to leak into validation and test sets. Now the stratified
+split runs on original images only; augmentation is applied solely to
+the training portion afterward.
+
+Also handles classes with fewer than 2 original images, which caused
+sklearn&#39;s stratified split to crash — those singletons are forced
+directly into the training set (where they get padded) and never appear
+in val or test.
+
+Co-Authored-By: Claude Sonnet 4.6 &lt;noreply@anthropic.com&gt; ([`021fb22`](https://github.com/mbari-org/vitstrain/commit/021fb2251e0347939036dd74ba779e0e06ce5c82))
+
+
 ## v0.12.0 (2026-11-28)
 
 ### Feature
