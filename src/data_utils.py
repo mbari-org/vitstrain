@@ -175,70 +175,128 @@ def create_dataset(logger: Logger, remove_long_tail: bool, raw_dataset_paths: Li
                     revised_stats[d.name] = count
         combined_stats = revised_stats
 
-    # Using PIL, augment by random cropping with overlap for all classes with fewer than min_images_per_class examples
-    # so that there are at least min_images_per_class examples per class
-    for d in train_dataset_root.iterdir():
-        if d.is_dir():
-            count = len(list(d.glob('*')))
-            if count < min_images_per_class and count > 0:
-                images = list(d.glob('*'))
-                augment_count = min_images_per_class - count
-                logger.info(f"Augmenting label {d.name} with {count} images to {count + augment_count} images")
-                for i in range(augment_count):
-                    image_path = images[i % count]
-                    image = Image.open(image_path)
-                    width, height = image.size
-                    # Random crop with 80% overlap
-                    new_width = int(width * 0.8)
-                    new_height = int(height * 0.8)
-                    left = np.random.randint(0, width - new_width + 1)
-                    top = np.random.randint(0, height - new_height + 1)
-                    right = left + new_width
-                    bottom = top + new_height
-                    cropped_image = image.crop((left, top, right, bottom))
-                    augmented_image_path = d / f"{image_path.stem}_aug_{i}{image_path.suffix}"
-                    cropped_image.save(augmented_image_path)
-                    combined_stats[d.name] += 1
-
-    with (train_dataset_root / 'stats.json').open('w') as f:
-        json.dump(combined_stats, f)
-
     # Write the deleted labels (from long-tail removal) and excluded labels to json files
     all_removed_labels = {**deleted_labels, **excluded_labels}
     with (train_dataset_root / 'deleted_labels.json').open('w') as f:
         json.dump(all_removed_labels, f)
 
-    # Load the dataset
+    # Collect original files per class and do a stratified file-level split BEFORE any augmentation,
+    # so that augmented images never appear in val or test.
+    original_files_by_class: Dict[str, List[Path]] = {}
+    for d in sorted(train_dataset_root.iterdir()):
+        if d.is_dir():
+            files = list(d.glob('*.jpg')) + list(d.glob('*.png'))
+            if files:
+                original_files_by_class[d.name] = files
+
+    all_orig_files = []
+    all_orig_labels = []
+    for class_name, files in original_files_by_class.items():
+        all_orig_files.extend(files)
+        all_orig_labels.extend([class_name] * len(files))
+
+    X_arr = np.array(all_orig_files, dtype=object)
+    y_arr = np.array(all_orig_labels)
+
+    # Classes with fewer than 2 original images can't be stratified (sklearn requires ≥2 per class).
+    # Force those images into the training set; they will be padded by augmentation below.
+    class_counts = {}
+    for lbl in y_arr:
+        class_counts[lbl] = class_counts.get(lbl, 0) + 1
+
+    force_train_mask = np.array([class_counts[lbl] < 2 for lbl in y_arr])
+    forced_train_files = X_arr[force_train_mask]
+
+    X_arr_split = X_arr[~force_train_mask]
+    y_arr_split = y_arr[~force_train_mask]
+
+    if len(forced_train_files):
+        logger.info(
+            f"Forcing {len(forced_train_files)} image(s) from singleton classes directly into train: "
+            f"{sorted(set(y_arr[force_train_mask]))}"
+        )
+
+    logger.info(f"Splitting {len(X_arr_split)} original images into train/val/test")
+    X_train_files, X_test_val_files, _, y_test_val = train_test_split(
+        X_arr_split, y_arr_split, test_size=0.2, random_state=42, stratify=y_arr_split
+    )
+
+    # For the val/test split, classes with only 1 member in the pool go to val.
+    tv_counts = {}
+    for lbl in y_test_val:
+        tv_counts[lbl] = tv_counts.get(lbl, 0) + 1
+    force_val_mask = np.array([tv_counts[lbl] < 2 for lbl in y_test_val])
+    forced_val_files = X_test_val_files[force_val_mask]
+
+    X_tv_split = X_test_val_files[~force_val_mask]
+    y_tv_split = y_test_val[~force_val_mask]
+
+    X_val_files, X_test_files, _, _ = train_test_split(
+        X_tv_split, y_tv_split, test_size=0.5, random_state=42, stratify=y_tv_split
+    )
+    X_train_files = np.concatenate([X_train_files, forced_train_files])
+    X_val_files   = np.concatenate([X_val_files,   forced_val_files])
+
+    # Build the train-file set (will grow when augmented images are added below)
+    train_file_abs: set[str] = {str(Path(f).resolve()) for f in X_train_files}
+    val_file_abs:   set[str] = {str(Path(f).resolve()) for f in X_val_files}
+    test_file_abs:  set[str] = {str(Path(f).resolve()) for f in X_test_files}
+
+    # Augment only the training split for classes with fewer than min_images_per_class examples.
+    train_files_by_class: Dict[str, List[Path]] = {}
+    for f in X_train_files:
+        fp = Path(f)
+        train_files_by_class.setdefault(fp.parent.name, []).append(fp)
+
+    for class_name, files in train_files_by_class.items():
+        count = len(files)
+        if 0 < count < min_images_per_class:
+            augment_count = min_images_per_class - count
+            logger.info(f"Augmenting label {class_name} with {count} training images to {count + augment_count} images")
+            for i in range(augment_count):
+                image_path = files[i % count]
+                image = Image.open(image_path)
+                width, height = image.size
+                # Random crop with 80% overlap
+                new_width = int(width * 0.8)
+                new_height = int(height * 0.8)
+                left = np.random.randint(0, width - new_width + 1)
+                top = np.random.randint(0, height - new_height + 1)
+                right = left + new_width
+                bottom = top + new_height
+                cropped_image = image.crop((left, top, right, bottom))
+                augmented_image_path = image_path.parent / f"{image_path.stem}_aug_{i}{image_path.suffix}"
+                cropped_image.save(augmented_image_path)
+                train_file_abs.add(str(augmented_image_path.resolve()))
+                combined_stats[class_name] = combined_stats.get(class_name, 0) + 1
+
+    with (train_dataset_root / 'stats.json').open('w') as f:
+        json.dump(combined_stats, f)
+
+    # Load the dataset (now includes augmented files)
     logger.info(f"Loading dataset {train_dataset_root}...")
     ds = load_dataset(train_dataset_root.as_posix())
 
-    logger.info(f"Splitting data")
-
-    # Convert to pandas dataframe
     df_train = ds['train'].to_pandas()
-
-    X = df_train['image']
-    y = df_train['label']
-
-    # Using sklearn train_test_split instead of huggingface because it has the stratify flag.
-    X_train, X_test_val, y_train, y_test_val = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
-
-    # Split the 20% test + valid in half test, half valid
-    X_val, X_test, y_val, y_test = train_test_split(
-        X_test_val, y_test_val, test_size=0.5, random_state=42, stratify=y_test_val
-    )
-
-    train_indices = list(map(int, X_train.index.tolist()))
-    val_indices = list(map(int, X_val.index.tolist()))
-    test_indices = list(map(int, X_test.index.tolist()))
 
     index_to_file = {
         int(idx): _image_value_to_relpath(df_train.at[idx, "image"], train_dataset_root)
         for idx in df_train.index.tolist()
     }
+
+    # Map file-path sets back to dataset indices
+    root_resolved = train_dataset_root.resolve()
+
+    def _to_abs(rel: str) -> str:
+        return str((root_resolved / rel).resolve())
+
+    train_indices = [idx for idx, rel in index_to_file.items() if _to_abs(rel) in train_file_abs]
+    val_indices   = [idx for idx, rel in index_to_file.items() if _to_abs(rel) in val_file_abs]
+    test_indices  = [idx for idx, rel in index_to_file.items() if _to_abs(rel) in test_file_abs]
+
     train_files = [index_to_file[idx] for idx in train_indices]
-    val_files = [index_to_file[idx] for idx in val_indices]
-    test_files = [index_to_file[idx] for idx in test_indices]
+    val_files   = [index_to_file[idx] for idx in val_indices]
+    test_files  = [index_to_file[idx] for idx in test_indices]
 
     if split_json_path is not None:
         split_json_path.parent.mkdir(parents=True, exist_ok=True)
